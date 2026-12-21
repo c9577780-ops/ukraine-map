@@ -1,0 +1,53 @@
+name: Render Ukraine Map Video
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        run: |
+          rm -rf work && mkdir -p work
+          unzip -o *.zip -d work
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Linux libraries & Bengali font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+            libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2 \
+            fonts-noto-core ffmpeg
+
+      - name: Render HQ MP4
+        working-directory: work
+        run: |
+          npm install
+          npm run data || true
+          npx remotion browser ensure
+          npx remotion render src/index.ts UkraineMapVideo out/ukraine-war-map.mp4 \
+            --image-format=png \
+            --codec=h264 \
+            --crf=16 \
+            --pixel-format=yuv420p \
+            --concurrency=1 \
+            --timeout=120000
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ukraine-war-map-1080x1920-hq
+          path: work/out/ukraine-war-map.mp4
+          retention-days: 30
