@@ -1,10 +1,30 @@
-name: Render Ukraine Map Video
+name: Render Map Video (Universal)
 
 on:
   workflow_dispatch:
+    inputs:
+      zip_file:
+        description: "Repo-তে থাকা zip ফাইলের নাম (খালি রাখলে সর্বশেষ zip নেবে)"
+        required: false
+        default: ""
+      composition_id:
+        description: "Remotion composition id (খালি রাখলে auto-detect করবে)"
+        required: false
+        default: ""
+      output_name:
+        description: "আউটপুট MP4 নাম (এক্সটেনশন ছাড়া)"
+        required: false
+        default: "output-video"
+
   push:
-    branches:
-      - main
+    branches: [main]
+    paths:
+      - "**.zip"
+      - ".github/workflows/render.yml"
+
+permissions:
+  contents: read
+  actions: write
 
 jobs:
   render:
@@ -12,69 +32,112 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Unzip project
-        run: |
-          rm -rf work && mkdir -p work
-          unzip -o *.zip -d work
-
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: "20"
 
-      - name: Install Linux libraries & Hind Siliguri Bengali font
+      - name: Install system tools & fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
-            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
-            libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2 \
-            fonts-noto-core fonts-beng ffmpeg curl
-          sudo mkdir -p /usr/share/fonts/truetype/custom
-          sudo curl -fsSL -o /usr/share/fonts/truetype/custom/HindSiliguri-Bold.ttf \
-            "https://github.com/google/fonts/raw/main/ofl/hindsiliguri/HindSiliguri-Bold.ttf"
-          sudo fc-cache -fv
+          sudo apt-get install -y unzip ffmpeg fonts-noto-core fonts-noto-extra
 
-      - name: Patch Root.tsx to use local system fonts (no timeout)
-        working-directory: work
+      - name: Extract zip & locate project root
+        id: locate
         run: |
-          cat > src/Root.tsx << 'EOF'
-          import React from 'react';
-          import { Composition } from 'remotion';
-          import { VIDEO } from './config';
-          import { MapVideo } from './MapVideo';
+          set -e
+          rm -rf /tmp/render_work && mkdir -p /tmp/render_work
 
-          export const RemotionRoot: React.FC = () => {
-            return (
-              <Composition
-                id="UkraineMapVideo"
-                component={MapVideo}
-                durationInFrames={VIDEO.durationInFrames}
-                fps={VIDEO.fps}
-                width={VIDEO.width}
-                height={VIDEO.height}
-              />
-            );
-          };
-          EOF
+          ZIP_INPUT="${{ github.event.inputs.zip_file }}"
+          if [ -n "$ZIP_INPUT" ]; then
+            ZIP_PATH="$ZIP_INPUT"
+          else
+            ZIP_PATH=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+          fi
 
-      - name: Render HQ MP4
-        working-directory: work
+          if [ -z "$ZIP_PATH" ] || [ ! -f "$ZIP_PATH" ]; then
+            echo "কোনো .zip ফাইল পাওয়া যায়নি।"
+            exit 1
+          fi
+
+          echo "Using zip: $ZIP_PATH"
+          unzip -q "$ZIP_PATH" -d /tmp/render_work
+
+          PKG_PATH=$(find /tmp/render_work -maxdepth 4 -name "package.json" | head -n 1 || true)
+          if [ -z "$PKG_PATH" ]; then
+            echo "zip-এর ভেতরে package.json পাওয়া যায়নি।"
+            exit 1
+          fi
+
+          PROJ_DIR=$(dirname "$PKG_PATH")
+          echo "Project root: $PROJ_DIR"
+          echo "proj_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+
+          BASE_NAME=$(basename "$ZIP_PATH" .zip)
+          OUT_NAME="${{ github.event.inputs.output_name }}"
+          if [ -z "$OUT_NAME" ] || [ "$OUT_NAME" = "output-video" ]; then
+            OUT_NAME="$BASE_NAME"
+          fi
+          echo "out_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.proj_dir }}
         run: |
-          npm install
-          npm run data || true
-          npx remotion browser ensure
-          npx remotion render src/index.ts UkraineMapVideo out/ukraine-war-map.mp4 \
-            --image-format=png \
-            --codec=h264 \
-            --crf=16 \
-            --pixel-format=yuv420p \
-            --concurrency=1 \
-            --timeout=120000
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Safe font/Root patch (only if needed)
+        working-directory: ${{ steps.locate.outputs.proj_dir }}
+        run: |
+          ROOT_FILE=$(find src -maxdepth 3 -name "Root.tsx" 2>/dev/null | head -n 1 || true)
+          if [ -z "$ROOT_FILE" ]; then
+            echo "Root.tsx নেই — প্যাচ স্কিপ করা হলো।"
+            exit 0
+          fi
+
+          # শুধু যদি আগে থেকেই Hind Siliguri/Google font রেফারেন্স থাকে তবেই নিরাপদ fallback যোগ করবে
+          if grep -q "Hind Siliguri\|@remotion/google-fonts" "$ROOT_FILE"; then
+            node -e '
+              const fs = require("fs");
+              const p = process.argv[1];
+              let s = fs.readFileSync(p, "utf8");
+              if (!s.includes("Noto Sans Bengali")) {
+                s = s.replace(/Hind Siliguri/g, "Noto Sans Bengali");
+                fs.writeFileSync(p, s, "utf8");
+              }
+            ' "$ROOT_FILE"
+          fi
+
+      - name: Render video (Remotion auto-detect)
+        id: render_video
+        working-directory: ${{ steps.locate.outputs.proj_dir }}
+        run: |
+          set -e
+          mkdir -p out
+          OUT_FILE="out/${{ steps.locate.outputs.out_name }}.mp4"
+          COMP_ID="${{ github.event.inputs.composition_id }}"
+
+          if [ -z "$COMP_ID" ]; then
+            COMP_ID=$(npx remotion compositions 2>/dev/null | awk '/^[A-Za-z0-9_-]+/{print $1; exit}' || true)
+          fi
+
+          if [ -n "$COMP_ID" ]; then
+            echo "Rendering composition: $COMP_ID"
+            npx remotion render "$COMP_ID" "$OUT_FILE" --codec h264
+          else
+            echo "Composition ID auto-detect হয়নি, Remotion CLI fallback চেষ্টা করা হচ্ছে..."
+            npx remotion render src/index.ts out.mp4 "$OUT_FILE" --codec h264
+          fi
+
+      - name: Upload rendered video artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: ukraine-war-map-1080x1920-hq
-          path: work/out/ukraine-war-map.mp4
-          retention-days: 30
+          name: rendered-video-${{ steps.locate.outputs.out_name }}
+          path: ${{ steps.locate.outputs.proj_dir }}/out/*.mp4
+          if-no-files-found: error
